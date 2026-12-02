@@ -1767,6 +1767,23 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.flash_attn_type   = params.flash_attn_type;
     cparams.cb_eval           = params.cb_eval;
     cparams.cb_eval_user_data = params.cb_eval_user_data;
+    if (std::getenv("AQ_FLASH_TRACE")) {
+        cparams.cb_eval = [](ggml_tensor * t, bool ask, void *) -> bool {
+            const bool match = std::strcmp(t->name, "aq-route-1") == 0 || std::strcmp(t->name, "aq-route-2") == 0;
+            if (ask || !match) { return match; }
+            GGML_ASSERT(t->type == GGML_TYPE_I32 && ggml_is_contiguous(t));
+            std::vector<int32_t> ids(ggml_nelements(t));
+            ggml_backend_tensor_get(t, ids.data(), 0, ids.size()*sizeof(int32_t));
+            std::ofstream out(std::getenv("AQ_FLASH_TRACE"), std::ios::app);
+            for (int64_t col = 0; col < t->ne[1]; ++col) {
+                out << t->name;
+                for (int64_t k = 0; k < t->ne[0]; ++k) { out << ' ' << ids[col*t->ne[0]+k]; }
+                out << '\n';
+            }
+            return true;
+        };
+        cparams.cb_eval_user_data = nullptr;
+    }
     cparams.offload_kqv       = !params.no_kv_offload;
     cparams.no_perf           = params.no_perf;
     cparams.op_offload        = !params.no_op_offload;

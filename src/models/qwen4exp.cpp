@@ -1,3 +1,5 @@
+#include <cstdlib>
+#include <cstring>
 #include "models.h"
 #include "llama-impl.h"
 #include "llama-memory-hybrid-idx.h"
@@ -545,10 +547,38 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
                 il);
         cur = ffn_mix.cur;
 
-        cur = build_layer_ffn(cur, il);
-        cb(cur, "ffn_out", il);
-
-        res_hc = build_hc_combine(res_hc, cur, ffn_mix.inject, il);
+        const char * mode = std::getenv("AQ_FLASH_ROUTE");
+        if (il == 24 && mode && (std::strcmp(mode, "fixed") == 0 || std::strcmp(mode, "fresh") == 0)) {
+            GGML_ASSERT(n_expert_used == 10);
+            ggml_tensor * first_ids = nullptr;
+            for (int pass = 0; pass < 2; ++pass) {
+                if (pass == 1) {
+                    const auto & layer = model.layers[il];
+                    ffn_mix = build_hc_mix(res_hc, layer.hc_ffn_norm, layer.hc_ffn_down,
+                            layer.hc_ffn_up, layer.hc_ffn_inject, layer.hc_ffn_down_inject, il);
+                }
+                ggml_tensor * logits = build_lora_mm(model.layers[il].ffn_gate_inp, ffn_mix.cur);
+                ggml_tensor * ids = (pass == 1 && std::strcmp(mode, "fixed") == 0)
+                    ? first_ids : ggml_argsort_top_k(ctx0, ggml_soft_max(ctx0, logits), n_expert_used);
+                if (pass == 0) {
+                    first_ids = ids;
+                }
+                if (std::getenv("AQ_FLASH_TRACE")) {
+                    ggml_tensor * trace = ggml_dup(ctx0, ids);
+                    ggml_set_name(trace, pass == 0 ? "aq-route-1" : "aq-route-2");
+                    ggml_build_forward_expand(gf, trace);
+                }
+                cur = build_layer_ffn(ffn_mix.cur, il, ids, logits);
+                if (pass == 1) {
+                    cur = ggml_scale(ctx0, cur, 0.125f);
+                }
+                res_hc = build_hc_combine(res_hc, cur, ffn_mix.inject, il);
+            }
+        } else {
+            cur = build_layer_ffn(cur, il);
+            cb(cur, "ffn_out", il);
+            res_hc = build_hc_combine(res_hc, cur, ffn_mix.inject, il);
+        }
 
         // "l_last" is the layer output name that build_cvec and imatrix look for
         cb(res_hc, "l_last", il);
@@ -1216,7 +1246,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
     return cur;
 }
 
-ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, const int il) {
+ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, const int il, ggml_tensor * selected, ggml_tensor * logits) {
     GGML_ASSERT(model.layers[il].ffn_gate_inp != nullptr);
 
     ggml_tensor * moe_out =
@@ -1230,7 +1260,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
             LLM_FFN_SILU, true,
             hparams.expert_weights_scale,
             LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX, il,
-            nullptr, model.layers[il].ffn_gate_up_exps);
+            logits, model.layers[il].ffn_gate_up_exps, selected);
     cb(moe_out, "ffn_moe_out", il);
 
     // shared experts, as in the Qwen3Next reference
