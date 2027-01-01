@@ -20,6 +20,49 @@ inline void check(bool valid, const std::string & error) {
     }
 }
 
+// Keep the original components usable. Never mix them with a partial packed set.
+struct fileset {
+    path root;
+    bool packed = false;
+
+    path part(int i) const {
+        return root / ("River-1-Base-IQ1_S-IQ2_XXS-IQ4_NL-0000" + std::to_string(i + 1) + "-of-00004.gguf");
+    }
+
+    explicit fileset(const path & dir) : root(dir) {
+        int present = 0;
+        for (int i = 0; i < 4; ++i) {
+            present += std::filesystem::is_regular_file(part(i));
+        }
+        check(present == 0 || present == 4, "incomplete four-part River-1 set");
+        packed = present == 4;
+    }
+
+    path block(int i) const {
+        return part(i < 16 ? 0 : i < 32 ? 1 : i < 47 ? 2 : 3);
+    }
+
+    path dense_file(int i) const {
+        return packed ? block(i) : root / "banks" / ("River-1-Base-blk" + std::to_string(i) + "-dense-BF16.gguf");
+    }
+
+    path bank_file(int i) const {
+        if (packed) { return block(i); }
+        const auto dir = root / (i == 0 ? "layer0" : "banks");
+        const auto base = "River-1-Base-blk" + std::to_string(i);
+        const auto mixed = dir / (base + "-IQ1_S-IQ2_XXS.gguf");
+        return std::filesystem::exists(mixed) ? mixed : dir / (base + "-IQ1_S.gguf");
+    }
+};
+
+inline int register_file(std::vector<std::string> & paths, const path & file) {
+    const auto name = file.string();
+    const auto it = std::find(paths.begin(), paths.end(), name);
+    if (it != paths.end()) { return int(it - paths.begin()); }
+    paths.push_back(name);
+    return int(paths.size()) - 1;
+}
+
 struct region {
     int file;
     uint64_t base;
@@ -208,15 +251,15 @@ struct bank {
             check(ids[j] == j, "incorrect expert order");
         }
         const char * names[] = {"gate", "up", "down"};
+        const int file_id = register_file(paths, file);
         for (int j = 0; j < 3; ++j) {
             const auto name = "blk." + std::to_string(layer) + ".ffn_" + names[j] + "_exps.weight";
             region & w = weights[j];
-            w = c.tensor(name, j == 2 ? mid : in, j == 2 ? in : mid, experts, int(paths.size()));
+            w = c.tensor(name, j == 2 ? mid : in, j == 2 ? in : mid, experts, file_id);
             check(w.type == GGML_TYPE_IQ1_S || w.type == GGML_TYPE_IQ1_M || w.type == GGML_TYPE_IQ2_XXS ||
                   (w.type == GGML_TYPE_BF16 && in <= 256 && mid <= 256), "unsupported expert encoding");
             bytes += top_k * w.stride;
         }
-        paths.push_back(file.string());
     }
 
     void submit(transfer & tx, const routing & r) const {
@@ -236,18 +279,22 @@ struct table {
     static constexpr int width = 160;
     static constexpr int row_bytes = 90;
 
-    table(const path & dir, int layer, engram_layout layout, std::vector<std::string> & paths) : layout(layout) {
+    table(const fileset & files, int layer, engram_layout layout, std::vector<std::string> & paths) : layout(layout) {
         const auto name = "River-1-Base-Engram-" + std::to_string(layer) + "-";
+        check(!files.packed || layer == 1 || layer == 30, "unexpected packed Engram layer");
         for (int i = 0; i < 2; ++i) {
-            const path file = dir / (name + std::to_string(i) + "-IQ4_NL.gguf");
+            const path file = files.packed ? files.part((layer == 1 ? 0 : 2) + i) :
+                files.root / "banks" / (name + std::to_string(i) + "-IQ4_NL.gguf");
             component c(file);
             const auto key = gguf_find_key(c.g, "river1.first_row");
             check(key >= 0 && gguf_get_kv_type(c.g, key) == GGUF_TYPE_UINT64 &&
-                  gguf_get_val_u64(c.g, key) == split && gguf_get_n_tensors(c.g) == 1, "bad Engram offset");
-            const auto rows = gguf_get_tensor_ne(c.g, 0)[1];
+                  gguf_get_val_u64(c.g, key) == split && (files.packed || gguf_get_n_tensors(c.g) == 1), "bad Engram offset");
+            const auto tensor = "blk." + std::to_string(layer) + ".engram.table." + std::to_string(i);
+            const auto id = gguf_find_tensor(c.g, tensor.c_str());
+            check(id >= 0, "missing " + tensor);
+            const auto rows = gguf_get_tensor_ne(c.g, id)[1];
             check(rows > 0 && uint64_t(rows) <= layout.rows - split, "invalid Engram rows");
-            auto t = c.tensor("blk." + std::to_string(layer) + ".engram.table." + std::to_string(i),
-                              width, rows, 1, int(paths.size()));
+            auto t = c.tensor(tensor, width, rows, 1, register_file(paths, file));
             check(t.type == GGML_TYPE_IQ4_NL, "expected IQ4_NL table");
             parts[i] = t;
             if (i == 0) {
@@ -255,7 +302,6 @@ struct table {
             } else {
                 check(split + rows == layout.rows, "incomplete table");
             }
-            paths.push_back(file.string());
         }
     }
 

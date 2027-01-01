@@ -412,19 +412,11 @@ struct layer {
     state cache;
     int index;
 
-    static path bank_file(const path & root, int i) {
-        const auto dir = root / (i == 0 ? "layer0" : "banks");
-        const auto base = "River-1-Base-blk" + std::to_string(i);
-        const auto mixed = dir / (base + "-IQ1_S-IQ2_XXS.gguf");
-        return std::filesystem::exists(mixed) ? mixed : dir / (base + "-IQ1_S.gguf");
-    }
-
-    layer(const config & c, const path & root, int i, std::vector<std::string> & paths) :
+    layer(const config & c, const fileset & files, int i, std::vector<std::string> & paths) :
         name("layers." + std::to_string(i) + "."),
-        w(root / "banks" / ("River-1-Base-blk" + std::to_string(i) + "-dense-BF16.gguf")),
-        b(bank_file(root, i), i, c.latent_dim, c.intermediate, paths), index(i) {
+        w(files.dense_file(i)), b(files.bank_file(i), i, c.latent_dim, c.intermediate, paths), index(i) {
         if (c.tables.count(i)) {
-            memory = std::make_unique<table>(root / "banks", i, c.tables.at(i), paths);
+            memory = std::make_unique<table>(files, i, c.tables.at(i), paths);
         }
     }
 
@@ -503,6 +495,7 @@ struct layer {
 } // namespace
 
 struct model::impl {
+    fileset files;
     config c;
     graph g;
     dense embedding;
@@ -513,18 +506,19 @@ struct model::impl {
     int pos = 0;
 
     impl(const path & root, int threads, int prefix) :
-        c(root / "meta"), g(threads), embedding(root / "banks" / "River-1-Base-embedding-BF16.gguf") {
+        files(root), c(root / "meta"), g(threads),
+        embedding(files.packed ? files.part(0) : root / "banks" / "River-1-Base-embedding-BF16.gguf") {
         check(prefix >= 0 && prefix <= c.layers, "invalid layer count");
         grams.fill(c.pad);
         std::vector<std::string> paths;
         for (int i = 0; i < (prefix ? prefix : c.layers); ++i) {
-            blocks.push_back(std::make_unique<layer>(c, root, i, paths));
+            blocks.push_back(std::make_unique<layer>(c, files, i, paths));
             if (blocks.back()->b.bytes > g.staging.size()) {
                 g.staging.resize(blocks.back()->b.bytes);
             }
         }
         if (!prefix) {
-            readout = std::make_unique<dense>(root / "banks" / "River-1-Base-readout-BF16.gguf");
+            readout = std::make_unique<dense>(files.packed ? files.part(3) : root / "banks" / "River-1-Base-readout-BF16.gguf");
         }
         reader.start(paths, 4);
     }

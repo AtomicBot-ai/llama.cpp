@@ -24,9 +24,48 @@ build/bin/test-river1
 
 ## Input tree
 
-Use a trusted copy of the [pinned metadata](https://huggingface.co/riverai-org/River-1-Base/tree/89ec1a28776df17cd27a4289a83b4ff00e93e298)
-and the matching verified component files. The public preview does not
-include the weights. The runtime never downloads files or runs HF code.
+The [AtomicChat release](https://huggingface.co/AtomicChat/River-1-Base-GGUF)
+has 130 components. Choose one of the following layouts and use a separate
+directory for each. The executable itself never downloads files or runs HF code.
+
+### Four GGUFs
+
+From this checkout, use Python 3.10+ and allow at least 674 GB for the
+output. The first command streams the public components straight into the
+four files. If you have already downloaded the full component tree, use
+the second command instead. For offline use, also supply
+`--recipe /path/to/packed-v1.json` from the model repository.
+
+```sh
+python3 tools/river1/pack.py ROOT
+# Alternative using existing components in ORIGINAL
+python3 tools/river1/pack.py ROOT --source ORIGINAL
+(cd ROOT && sha256sum --check SHA256SUMS)
+```
+
+The packer verifies the pinned recipe and the original SHA-256 of every
+component, including the original GGUF header. It copies tensor bytes without
+decoding or requantizing them. It keeps the calibration metadata per layer.
+Each part holds one Engram half and a contiguous range of layers. The first
+part also holds the embedding, and the last part holds the readout.
+
+| Part | Blocks (zero-based) | Engram layer, half | Bytes |
+|---|---|---|---:|
+| 1 | 0-15 | 1, first | 172,266,926,112 |
+| 2 | 16-31 | 1, second | 169,330,898,112 |
+| 3 | 32-46 | 30, first | 160,603,930,912 |
+| 4 | 47-61 | 30, second | 171,467,696,160 |
+
+Use `--jobs 1` for sequential transfers. Run the same command after an
+interruption. It verifies already written components and restarts the
+unfinished component of each shard. Output checksums are generated locally.
+The model loader rejects incomplete four-part sets. The standalone replay
+tools still expect the individual components.
+
+### Original components
+
+Keep the original file names and use the exact [source metadata](https://huggingface.co/riverai-org/River-1-Base/tree/89ec1a28776df17cd27a4289a83b4ff00e93e298)
+included with the release.
 
 ```text
 ROOT/meta/{config.json,engram.json,tokenizer.json}
@@ -73,7 +112,7 @@ latent SwiGLU, two shared experts, stream collapse and the output projection.
 Local KV history is bounded. Global KV grows with the prompt. The 16 global
 blocks alone store 512 KiB per cached position in FP32 before allocation
 rounding. The source context limit is not a tested memory or speed guarantee.
-The planned mix requests 5,010,096,128 expert bytes plus 4,320 table bytes per
+The released mix requests 5,010,096,128 expert bytes plus 4,320 table bytes per
 token. The largest expert staging buffer is 83 MiB.
 
 ## Validation
