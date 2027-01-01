@@ -10,3 +10,12 @@ if (LLAMA_BUILD_TESTS)
     target_compile_features(test-river1 PRIVATE cxx_std_17)
     add_test(NAME test-river1 COMMAND test-river1)
 endif()
+
+add_library(llama-river1-model STATIC model.cpp)
+target_compile_features(llama-river1-model PUBLIC cxx_std_17)
+target_include_directories(llama-river1-model SYSTEM PRIVATE "${LLAMA_RIVER1_MAYA_DIR}/src/ds4" "${PROJECT_SOURCE_DIR}/vendor")
+target_link_libraries(llama-river1-model PRIVATE ggml ggml-cpu Threads::Threads)
+
+add_executable(llama-river1 main.cpp)
+target_include_directories(llama-river1 SYSTEM PRIVATE "${PROJECT_SOURCE_DIR}/vendor")
+target_link_libraries(llama-river1 PRIVATE llama-river1-model)

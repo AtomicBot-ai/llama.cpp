@@ -1,6 +1,4 @@
-#include "river1.h"
-#include "ggml-cpp.h"
-#include "ggml-cpu.h"
+#include "graph.h"
 #include "ds4_engram_io.hpp"
 #include <nlohmann/json.hpp>
 
@@ -114,13 +112,6 @@ void gather_iq4(const json & rows, int layer, const char * first, const char * s
     require(out.good(), "IQ4_NL output write failed");
 }
 
-struct projections {
-    ggml_tensor * gate;
-    ggml_tensor * up;
-    ggml_tensor * down;
-    size_t bytes;
-};
-
 // The pilot stores either a full MoE layer or a sorted subset of the original expert ids.
 projections load(ggml_context * ctx, const char * path, const routing & r, int layer) {
     gguf_context_ptr meta(gguf_init_from_file(path, {true, nullptr}));
@@ -171,19 +162,7 @@ projections load(ggml_context * ctx, const char * path, const routing & r, int l
 }
 
 ggml_tensor * compute(ggml_context * ctx, const projections & w, const routing & r, const float * x) {
-    auto * slots = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, top_k, 1);
-    auto * ids = static_cast<int32_t *>(slots->data);
-    std::iota(ids, ids + top_k, 0);
-    auto * input = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, latent, 1, 1);
-    std::copy_n(x, latent, static_cast<float *>(input->data));
-    auto * gate = ggml_mul_mat_id(ctx, w.gate, input, slots);
-    auto * up   = ggml_mul_mat_id(ctx, w.up, input, slots);
-    auto * act  = ggml_mul(ctx, ggml_silu(ctx, gate), up);
-    auto * down = ggml_mul_mat_id(ctx, w.down, act, slots);
-    auto * weights = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, top_k);
-    std::copy_n(r.weights.data(), top_k, static_cast<float *>(weights->data));
-    auto * weighted = ggml_mul(ctx, down, weights);
-    auto * result = ggml_sum_rows(ctx, ggml_cont(ctx, ggml_transpose(ctx, weighted)));
+    auto * result = build_experts(ctx, w, r, x);
     auto * graph = ggml_new_graph(ctx);
     ggml_build_forward_expand(graph, result);
     require(ggml_graph_compute_with_ctx(ctx, graph, 8) == GGML_STATUS_SUCCESS, "ggml compute failed");

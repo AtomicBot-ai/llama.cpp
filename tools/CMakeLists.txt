@@ -47,7 +47,7 @@ else()
     add_subdirectory(results)
 endif()
 
-set(LLAMA_RIVER1_MAYA_DIR "" CACHE PATH "Optional Project Maya source for River-1 component replay")
+set(LLAMA_RIVER1_MAYA_DIR "" CACHE PATH "Optional Project Maya source for River-1 inference and replay")
 if (LLAMA_RIVER1_MAYA_DIR)
     add_subdirectory(river1)
 endif()

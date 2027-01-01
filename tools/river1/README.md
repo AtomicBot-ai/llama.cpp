@@ -1,22 +1,106 @@
-# River-1 component replay
+# River-1 with Maya
 
-This opt-in Linux tool exercises the routed branch of one River-1 layer on a captured
-token. The normal llama loader and server do not yet support River-1.
-Attention, residual streams, the shared experts, readout and KV state are
-outside this test. The changes do not introduce a new public model type.
+The opt-in `llama-river1-model` C++ library and `llama-river1` executable
+implement single-document, incremental River-1-Base inference on Linux.
+They consume the AtomicChat component layout. The normal llama model
+loader, llama-cli, llama-server and Atomic Chat do not load this layout.
+The runtime uses ggml CPU kernels. Maya serves the routed weights and Engram
+rows from local files. There is no CUDA compute path in this target.
 
 Use [Project Maya](https://github.com/mw00/project-maya) at commit
 `58ad9406b09306780e809c23f8ec70463f398b73` (the Atomic Engine pin).
 Maya's buffered EgReader runs four read threads. It reads only the selected
-16 gate, up and down slices from GGUF into compact slots, plus optionally
-the 48 Engram rows. GGML runs the latent SwiGLU on CPU. OS page caching
+16 gate, up and down slices per layer into compact slots. It prefetches the
+48 Engram rows when the token arrives. Expert transfers overlap the latent
+and shared projections. OS page caching
 applies. This does not measure uncached SSD speed or GPU throughput.
 
 ```sh
 cmake -S . -B build -DLLAMA_BUILD_SERVER=OFF -DGGML_CUDA=OFF \
   -DLLAMA_RIVER1_MAYA_DIR=/absolute/path/to/project-maya
-cmake --build build --target test-river1 llama-river1-replay -j 8
+cmake --build build --target test-river1 llama-river1 llama-river1-replay -j 8
 build/bin/test-river1
+```
+
+## Input tree
+
+Use a trusted copy of the [pinned metadata](https://huggingface.co/riverai-org/River-1-Base/tree/89ec1a28776df17cd27a4289a83b4ff00e93e298)
+and the matching verified component files. The public preview does not
+include the weights. The runtime never downloads files or runs HF code.
+
+```text
+ROOT/meta/{config.json,engram.json,tokenizer.json}
+ROOT/banks/River-1-Base-{embedding,readout}-BF16.gguf
+ROOT/banks/River-1-Base-blk{0..61}-dense-BF16.gguf
+ROOT/layer0/River-1-Base-blk0-IQ1_S-IQ2_XXS.gguf
+ROOT/banks/River-1-Base-blk{1..61}-{IQ1_S,IQ1_S-IQ2_XXS}.gguf
+ROOT/banks/River-1-Base-Engram-{1,30}-{0,1}-IQ4_NL.gguf
+```
+
+Each block uses one expert file. If both are present the mixed bank wins.
+The complete graph requires all 1,536 expert IDs in order. Dense tensors
+retain HF names and orientation. The loader transposes linear weights once,
+keeps them resident, and reads only the required token embedding. The pilot
+uses BF16 projections with FP32 controllers and a first-layer FP32 router.
+It does not emulate the vendor's NVFP4/MXFP8 arithmetic.
+
+## Decode
+
+```sh
+# Full base completion. Requires the Python tokenizers package.
+python3 tools/river1/generate.py ROOT 'The capital of France is' \
+  --binary build/bin/llama-river1 --tokens 4 --threads 8
+
+# Direct token ids. Supply BOS explicitly, or pass - to read the JSON array on stdin.
+build/bin/llama-river1 ROOT '[128000,791]' --predict 4 --dump logits.f32
+
+# Check only the first two complete blocks while later weights are pending.
+build/bin/llama-river1 ROOT '[128000,791]' --prefix 2 --trace --repeat 2 --dump prefix.f32
+```
+
+Each output line records one consumed token, position, block count and
+logical Maya bytes. `--trace` includes the ranked expert IDs. `--predict N`
+selects up to N greedy tokens, stopping at EOS. `--repeat N` resets all KV,
+convolution and n-gram state at document boundaries. `--dump` emits FP32
+logits [step, vocabulary] or, only with `--prefix N`, residual streams
+[step, 4, width] at the end of N blocks. Prefix runs cannot generate.
+`--states` captures [step, layer, 4, width] for comparisons.
+
+The model runs gated embedding RMSNorm, four mHC streams, Sinkhorn residual
+transport, local GQA with partial adjacent RoPE, global projected MLA with
+clipped SSMax, exclusive attention, causal four-tap convolutions, routed
+latent SwiGLU, two shared experts, stream collapse and the output projection.
+Local KV history is bounded. Global KV grows with the prompt. The 16 global
+blocks alone store 512 KiB per cached position in FP32 before allocation
+rounding. The source context limit is not a tested memory or speed guarantee.
+The planned mix requests 5,010,096,128 expert bytes plus 4,320 table bytes per
+token. The largest expert staging buffer is 83 MiB.
+
+## Validation
+
+On a test worker with the reviewed Python reference in the `meta` package,
+PyTorch, NumPy, tokenizers and the matching transformers version, run from
+the directory containing `meta`. Set `FORK` to the absolute checkout path.
+
+```sh
+export PYTHONPATH="$PWD:$FORK/gguf-py"
+python3 "$FORK/tools/river1/test-reference.py" "$FORK/build/bin/llama-river1" --layers 5
+python3 "$FORK/tools/river1/test-reference.py" "$FORK/build/bin/llama-river1" --layers 62
+```
+
+These tests generate temporary narrow BF16 expert banks and real IQ4_NL
+row encodings. They exercise both attention types, local eviction, global
+growth, both lookups, prefill vs decode, reset, invalid tokens and greedy
+continuation. They compare individual blocks on identical inputs and
+report accumulated logit drift against HF. `--strict-logits` additionally
+requires relative L2 below 5%. The 62-block fixture currently exceeds that
+target on the Lambda CPU. Different BF16 rounding can change subsequent
+top-16 selections. Always report the measured drift separately from the
+block checks. Full checkpoint quality and hardware fit remain unverified.
+
+## Isolated component replay
+
+```sh
 build/bin/llama-river1-replay layer.gguf input.bin engram.json tokens.json out.f32 \
   layer1.bf16 layer30.bf16 rows.bf16
 ```
