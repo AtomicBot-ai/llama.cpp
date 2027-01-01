@@ -25,6 +25,14 @@ struct fileset {
     path root;
     bool packed = false;
     bool small = false;
+    bool numbered = false;
+
+    // Hub order is one-based. Dense and expert banks alternate between
+    // the embedding and the four Engram halves, followed by the readout.
+    path shard(int n) const {
+        const auto id = std::to_string(n);
+        return root / ("River-1-Base-Maya-Mixed-IQ1_S-" + std::string(5 - id.size(), '0') + id + "-of-00130.gguf");
+    }
 
     path part(int i) const {
         return root / ("River-1-Base-IQ1_S-IQ2_XXS-IQ4_NL-0000" + std::to_string(i + 1) + "-of-00004.gguf");
@@ -48,7 +56,13 @@ struct fileset {
         }
         check(weights == 0 || weights == 11, "incomplete eleven-part River-1 weights");
         small = weights == 11;
-        check(!(small && packed), "use a separate directory for each River-1 layout");
+        int parts = 0;
+        for (int n = 1; n <= 130; ++n) {
+            parts += std::filesystem::is_regular_file(shard(n));
+        }
+        check(parts == 0 || parts == 130, "incomplete numbered River-1 set");
+        numbered = parts == 130;
+        check(int(small) + int(packed) + int(numbered) <= 1, "use a separate directory for each River-1 layout");
     }
 
     path block(int i) const {
@@ -56,6 +70,7 @@ struct fileset {
     }
 
     path dense_file(int i) const {
+        if (numbered) { return shard(2 + 2*i); }
         if (small) {
             static constexpr std::array<int, 10> ends = {1, 5, 9, 14, 18, 23, 27, 40, 51, 60};
             return small_part(int(std::upper_bound(ends.begin(), ends.end(), i) - ends.begin()));
@@ -64,6 +79,7 @@ struct fileset {
     }
 
     path bank_file(int i) const {
+        if (numbered) { return shard(3 + 2*i); }
         if (small) {
             return small_part(i < 42 ? i / 6 : 7 + (i - 42) / 5);
         }
@@ -75,6 +91,7 @@ struct fileset {
     }
 
     path endpoint(bool output) const {
+        if (numbered) { return shard(output ? 130 : 1); }
         if (small) { return small_part(output ? 10 : 0); }
         if (packed) { return part(output ? 3 : 0); }
         return root / "banks" / (output ? "River-1-Base-readout-BF16.gguf" : "River-1-Base-embedding-BF16.gguf");
@@ -307,9 +324,10 @@ struct table {
 
     table(const fileset & files, int layer, engram_layout layout, std::vector<std::string> & paths) : layout(layout) {
         const auto name = "River-1-Base-Engram-" + std::to_string(layer) + "-";
-        check(!files.packed || layer == 1 || layer == 30, "unexpected packed Engram layer");
+        check(!(files.packed || files.numbered) || layer == 1 || layer == 30, "unexpected packed Engram layer");
         for (int i = 0; i < 2; ++i) {
-            const path file = files.packed ? files.part((layer == 1 ? 0 : 2) + i) :
+            const int index = (layer == 1 ? 0 : 2) + i;
+            const path file = files.numbered ? files.shard(126 + index) : files.packed ? files.part(index) :
                 files.root / "banks" / (name + std::to_string(i) + "-IQ4_NL.gguf");
             component c(file);
             const auto key = gguf_find_key(c.g, "river1.first_row");

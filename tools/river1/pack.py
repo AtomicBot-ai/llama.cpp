@@ -15,6 +15,30 @@ SMALL_RECIPE = "cc7630ab96651dff63e2cb50190334fab8401e64e1a074a3903ed737d8fe3888
 BUF = 8 << 20
 
 
+def shard_name(n):
+    return f"River-1-Base-Maya-Mixed-IQ1_S-{n:05d}-of-00130.gguf"
+
+
+def use_numbered_source(src, recipe):
+    """Only accept a complete, verified mapping from the Hub's numbered release."""
+    if not any((src/shard_name(i)).exists() for i in range(1,131)):
+        return
+    expected = {shard_name(i) for i in range(1,131)}
+    by_hash = {}
+    for line in (src/"SHA256SUMS").read_text().splitlines():
+        digest, name = line.split()
+        if name in expected:
+            if digest in by_hash or not (src/name).is_file():
+                raise ValueError(f"duplicate hash or missing shard: {name}")
+            by_hash[digest] = name
+            expected.remove(name)
+    sources = [entry for part in recipe["parts"] for entry in part["sources"]]
+    if expected or len(sources) != 130 or set(by_hash) != {s["sha256"] for s in sources}:
+        raise ValueError("numbered source does not match the pinned recipe")
+    for entry in sources:
+        entry["path"] = by_hash[entry["sha256"]]
+
+
 def checked(data, expected, name):
     if hashlib.sha256(data).hexdigest() != expected:
         raise ValueError(f"SHA256 mismatch for {name}")
@@ -132,7 +156,7 @@ def pack(src, out, base, part):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("out", type=Path)
-    parser.add_argument("--source", type=Path, help="directory with the original 130 GGUFs, meta, LICENSE and NOTICE")
+    parser.add_argument("--source", type=Path, help="original or numbered 130 GGUFs with SHA256SUMS, meta, LICENSE and NOTICE")
     parser.add_argument("--max-50gb", action="store_true", help="11 weight parts and four Engram tables, all under 50 GB")
     parser.add_argument("--recipe", type=Path, help="local copy of the selected packing recipe")
     parser.add_argument("--jobs", type=int, default=4, choices=range(1,5))
@@ -144,6 +168,8 @@ def main():
     out = args.out
     if args.source and args.source.resolve() == out.resolve():
         parser.error("use a separate output directory")
+    if args.source:
+        use_numbered_source(args.source, recipe)
     out.mkdir(parents=True, exist_ok=True)
     (out/"meta").mkdir(exist_ok=True)
     if args.max_50gb:

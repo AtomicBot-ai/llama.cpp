@@ -6,7 +6,7 @@ import tempfile
 import unittest
 import zlib
 
-from pack import pack
+from pack import pack, shard_name, use_numbered_source
 
 
 class PackTests(unittest.TestCase):
@@ -41,6 +41,26 @@ class PackTests(unittest.TestCase):
         self.dst.write_bytes(b"0"*len(self.expected))
         with self.assertRaises(ValueError):
             self.run_pack()
+
+    def test_numbered_source(self):
+        entries = [dict(path=str(i), sha256=f"{i:064x}") for i in range(1,131)]
+        recipe = {"parts":[{"sources":entries}]}
+        use_numbered_source(self.src, recipe)
+        self.assertEqual(entries[0]["path"], "1")
+        for i in range(1,131):
+            (self.src/shard_name(i)).touch()
+        lines = [f"{i:064x}  {shard_name(131-i)}\n" for i in range(1,131)]
+        sums = self.src/"SHA256SUMS"
+        sums.write_text("".join(lines[:-1]))
+        with self.assertRaises(ValueError):
+            use_numbered_source(self.src, recipe)
+        sums.write_text("".join(lines))
+        use_numbered_source(self.src, recipe)
+        self.assertEqual(entries[0]["path"], shard_name(130))
+        self.assertEqual(entries[-1]["path"], shard_name(1))
+        (self.src/shard_name(66)).unlink()
+        with self.assertRaises(ValueError):
+            use_numbered_source(self.src, recipe)
 
     def test_resume(self):
         p = self.src/"1"

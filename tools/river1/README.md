@@ -28,6 +28,22 @@ The [AtomicChat release](https://huggingface.co/AtomicChat/River-1-Base-GGUF)
 originally shipped as 130 components. Choose a layout below and use a separate
 directory for each. The executable itself never downloads files or runs HF code.
 
+### Numbered Hub download
+
+```sh
+hf download AtomicChat/River-1-Base-GGUF --local-dir ROOT
+(cd ROOT && sha256sum --check SHA256SUMS)
+```
+
+The 130 numbered files form one mixed-precision River model. Part 1 stores
+the embedding. Parts 2–125 alternate between dense and expert weights for
+blocks 0–61. Parts 126–129 store four Engram halves, followed by the readout
+in part 130. The runner opens the component GGUFs individually through Maya.
+They are not inputs to a generic GGUF merge command. Previous builds can
+still use the [original files](https://huggingface.co/AtomicChat/River-1-Base-GGUF/tree/389e9223c2ad8c3585e9de647a9e0a282e9240f6).
+Both packing modes accept either set of names with `--source`. Keep the
+included SHA256SUMS for the numbered set.
+
 ### Files under 50 GB
 
 The 15-file layout uses eleven numbered weight files in ROOT and four
