@@ -69,6 +69,51 @@ void gather(const json & rows, const char * first, const char * second, const ch
     require(out.good(), "Engram write failed");
 }
 
+// The two IQ4_NL shards cover one table. Validate both before queueing reads.
+void gather_iq4(const json & rows, int layer, const char * first, const char * second, const char * output) {
+    constexpr uint32_t width = 90;
+    const auto & ids = rows.at(layer == 1 ? 0 : 1);
+    const uint64_t count = layer == 1 ? 733337300ULL : 733351712ULL;
+    std::array<uint8_t, 24 * width> data;
+    maya::ds4::EgBatch batch;
+    uint64_t start = 0;
+    for (int file = 0; file < 2; ++file) {
+        gguf_context_ptr meta(gguf_init_from_file(file == 0 ? first : second, {true, nullptr}));
+        auto * g = meta.get();
+        require(g && gguf_get_n_tensors(g) == 1, "bad Engram shard");
+        const auto key = gguf_find_key(g, "river1.first_row");
+        require(key >= 0 && gguf_get_kv_type(g, key) == GGUF_TYPE_UINT64 &&
+                gguf_get_val_u64(g, key) == start, "bad Engram row offset");
+        const auto name = "blk." + std::to_string(layer) + ".engram.table." + std::to_string(file);
+        require(gguf_get_tensor_name(g, 0) == name && gguf_get_tensor_type(g, 0) == GGML_TYPE_IQ4_NL,
+                "unexpected Engram tensor");
+        const auto * ne = gguf_get_tensor_ne(g, 0);
+        require(ne[0] == 160 && ne[1] > 0 && uint64_t(ne[1]) <= count - start &&
+                ne[2] == 1 && ne[3] == 1, "bad Engram shape");
+        const uint64_t base = gguf_get_data_offset(g) + gguf_get_tensor_offset(g, 0);
+        for (size_t j = 0; j < ids.size(); ++j) {
+            const uint64_t id = ids.at(j);
+            if (id >= start && id - start < uint64_t(ne[1])) {
+                batch.reads.push_back({file, base + (id - start) * width, width, data.data() + j * width});
+            }
+        }
+        start += ne[1];
+    }
+    require(start == count && batch.reads.size() == 24, "incomplete Engram shards");
+    maya::ds4::EgReader reader;
+    reader.start({first, second}, 4);
+    reader.submit(batch);
+    reader.wait(batch);
+    require(std::all_of(batch.ok.begin(), batch.ok.end(), [](uint8_t ok) { return ok == 1; }),
+            "short or failed IQ4_NL read");
+    std::array<float, 24 * 160> values;
+    ggml_get_type_traits(GGML_TYPE_IQ4_NL)->to_float(data.data(), values.data(), values.size());
+    std::ofstream out(output, std::ios::binary);
+    out.write(reinterpret_cast<const char *>(values.data()), sizeof(values));
+    out.close();
+    require(out.good(), "IQ4_NL output write failed");
+}
+
 struct projections {
     ggml_tensor * gate;
     ggml_tensor * up;
@@ -77,7 +122,7 @@ struct projections {
 };
 
 // The pilot stores either a full MoE layer or a sorted subset of the original expert ids.
-projections load(ggml_context * ctx, const char * path, const routing & r) {
+projections load(ggml_context * ctx, const char * path, const routing & r, int layer) {
     gguf_context_ptr meta(gguf_init_from_file(path, {true, nullptr}));
     auto * g = meta.get();
     require(g, "cannot read GGUF");
@@ -93,7 +138,8 @@ projections load(ggml_context * ctx, const char * path, const routing & r) {
     maya::ds4::EgBatch batch;
     size_t bytes = 0;
     auto schedule = [&](const char * name, int in, int out) {
-        const auto tensor = gguf_find_tensor(g, name);
+        const auto full = "blk." + std::to_string(layer) + "." + name;
+        const auto tensor = gguf_find_tensor(g, full.c_str());
         require(tensor >= 0, "missing expert tensor");
         const auto type = gguf_get_tensor_type(g, tensor);
         require(type == GGML_TYPE_IQ1_S || type == GGML_TYPE_IQ1_M || type == GGML_TYPE_IQ2_XXS,
@@ -112,9 +158,9 @@ projections load(ggml_context * ctx, const char * path, const routing & r) {
         }
         return w;
     };
-    auto * gate = schedule("blk.0.ffn_gate_exps.weight", latent, hidden);
-    auto * up   = schedule("blk.0.ffn_up_exps.weight", latent, hidden);
-    auto * down = schedule("blk.0.ffn_down_exps.weight", hidden, latent);
+    auto * gate = schedule("ffn_gate_exps.weight", latent, hidden);
+    auto * up   = schedule("ffn_up_exps.weight", latent, hidden);
+    auto * down = schedule("ffn_down_exps.weight", hidden, latent);
     maya::ds4::EgReader reader;
     reader.start({path}, 4);
     reader.submit(batch);
@@ -153,14 +199,23 @@ int main(int argc, char ** argv) try {
     std::ifstream input(argv[2], std::ios::binary);
     require(input.read(reinterpret_cast<char *>(in.data()), sizeof(in)) && input.peek() == EOF, "invalid input size");
     const auto r = route(in.data(), in.data() + experts);
-    auto rows = lookup(argv[3], json::parse(std::ifstream(argv[4])).at("tokens"));
+    const auto trace = json::parse(std::ifstream(argv[4]));
+    const int layer = trace.value("layer", 0);
+    require(0 <= layer && layer < 62, "invalid River layer");
+    auto rows = lookup(argv[3], trace.at("tokens"));
     if (argc == 9) {
-        gather(rows, argv[6], argv[7], argv[8]);
+        if (trace.contains("iq4_layer")) {
+            int id = trace.at("iq4_layer");
+            require(id == 1 || id == 30, "invalid lookup layer");
+            gather_iq4(rows, id, argv[6], argv[7], argv[8]);
+        } else {
+            gather(rows, argv[6], argv[7], argv[8]);
+        }
     }
     ggml_cpu_init();
     ggml_context_ptr ctx(ggml_init({128u << 20, nullptr, false}));
     require(ctx != nullptr, "allocation failed");
-    const auto w = load(ctx.get(), argv[1], r);
+    const auto w = load(ctx.get(), argv[1], r, layer);
     auto * y = compute(ctx.get(), w, r, in.data() + 2 * experts);
     require(ggml_nbytes(y) == latent * sizeof(float), "unexpected output size");
     const auto * values = static_cast<const float *>(y->data);
