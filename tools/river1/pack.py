@@ -1,4 +1,4 @@
-"""Stream the pinned AtomicChat River-1 release into four GGUFs. Uses only Python's standard library."""
+"""Stream the pinned AtomicChat River-1 release into 15 or four GGUFs. Uses only Python's standard library."""
 import argparse
 import base64
 from concurrent.futures import ThreadPoolExecutor
@@ -11,6 +11,7 @@ import zlib
 
 BASE = "https://huggingface.co/AtomicChat/River-1-Base-GGUF/resolve/"
 RECIPE = "83f35a8e78198ec23c600389f9a37b6bd86d3a0c57e948e6a576ae3edbf5adb9"
+SMALL_RECIPE = "cc7630ab96651dff63e2cb50190334fab8401e64e1a074a3903ed737d8fe3888"
 BUF = 8 << 20
 
 
@@ -132,17 +133,21 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("out", type=Path)
     parser.add_argument("--source", type=Path, help="directory with the original 130 GGUFs, meta, LICENSE and NOTICE")
-    parser.add_argument("--recipe", type=Path, help="local copy of packed-v1.json")
+    parser.add_argument("--max-50gb", action="store_true", help="11 weight parts and four Engram tables, all under 50 GB")
+    parser.add_argument("--recipe", type=Path, help="local copy of the selected packing recipe")
     parser.add_argument("--jobs", type=int, default=4, choices=range(1,5))
     args = parser.parse_args()
-    raw = args.recipe.read_bytes() if args.recipe else small(BASE + "main/packed-v1.json")
-    recipe = json.loads(checked(raw, RECIPE, "packing recipe"))
+    name = "packed-50gb-v1.json" if args.max_50gb else "packed-v1.json"
+    raw = args.recipe.read_bytes() if args.recipe else small(BASE + "main/" + name)
+    recipe = json.loads(checked(raw, SMALL_RECIPE if args.max_50gb else RECIPE, "packing recipe"))
     base = BASE + recipe["revision"] + "/"
     out = args.out
     if args.source and args.source.resolve() == out.resolve():
         parser.error("use a separate output directory")
     out.mkdir(parents=True, exist_ok=True)
     (out/"meta").mkdir(exist_ok=True)
+    if args.max_50gb:
+        (out/"banks").mkdir(exist_ok=True)
     for name, digest in recipe["metadata"].items():
         data = (args.source/name).read_bytes() if args.source else small(base + name)
         checked(data,digest,name)
@@ -152,10 +157,13 @@ def main():
             atomic_write(out/name,data)
     with ThreadPoolExecutor(args.jobs) as pool:
         list(pool.map(lambda p: pack(args.source,out,base,p),recipe["parts"]))
-    sums = "".join((out/p["name"]).with_suffix(".sha256").read_text() for p in recipe["parts"])
+    sums = ""
+    for p in recipe["parts"]:
+        digest = (out/p["name"]).with_suffix(".sha256").read_text().split()[0]
+        sums += f"{digest}  {p['name']}\n"
     sums += "".join(f"{h}  {n}\n" for n,h in recipe["metadata"].items())
     atomic_write(out/"SHA256SUMS",sums.encode())
-    print("All four GGUF files complete.", flush=True)
+    print("GGUF files complete:", len(recipe["parts"]), flush=True)
 
 
 if __name__ == "__main__":

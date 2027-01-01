@@ -25,8 +25,26 @@ build/bin/test-river1
 ## Input tree
 
 The [AtomicChat release](https://huggingface.co/AtomicChat/River-1-Base-GGUF)
-has 130 components. Choose one of the following layouts and use a separate
+originally shipped as 130 components. Choose a layout below and use a separate
 directory for each. The executable itself never downloads files or runs HF code.
+
+### Files under 50 GB
+
+The 15-file layout uses eleven numbered weight files in ROOT and four
+unchanged IQ4_NL Engram files in ROOT/banks. All fifteen are required.
+The largest file is 49,845,810,560 bytes. A shard can contain different
+ranges of dense and expert layers to stay below the limit.
+
+```sh
+python3 tools/river1/pack.py ROOT --max-50gb
+# Alternative using the original 130 files
+python3 tools/river1/pack.py ROOT --max-50gb --source ORIGINAL
+(cd ROOT && sha256sum --check SHA256SUMS)
+```
+
+Use `--recipe /path/to/packed-50gb-v1.json` with `--source` to work
+offline. Both recipes read the same pinned revision of the model.
+Keep outputs from different packing modes in separate directories.
 
 ### Four GGUFs
 

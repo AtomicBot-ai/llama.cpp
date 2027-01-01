@@ -507,7 +507,7 @@ struct model::impl {
 
     impl(const path & root, int threads, int prefix) :
         files(root), c(root / "meta"), g(threads),
-        embedding(files.packed ? files.part(0) : root / "banks" / "River-1-Base-embedding-BF16.gguf") {
+        embedding(files.endpoint(false)) {
         check(prefix >= 0 && prefix <= c.layers, "invalid layer count");
         grams.fill(c.pad);
         std::vector<std::string> paths;
@@ -518,7 +518,7 @@ struct model::impl {
             }
         }
         if (!prefix) {
-            readout = std::make_unique<dense>(files.packed ? files.part(3) : root / "banks" / "River-1-Base-readout-BF16.gguf");
+            readout = std::make_unique<dense>(files.endpoint(true));
         }
         reader.start(paths, 4);
     }

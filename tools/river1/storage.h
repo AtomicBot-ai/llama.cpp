@@ -24,9 +24,15 @@ inline void check(bool valid, const std::string & error) {
 struct fileset {
     path root;
     bool packed = false;
+    bool small = false;
 
     path part(int i) const {
         return root / ("River-1-Base-IQ1_S-IQ2_XXS-IQ4_NL-0000" + std::to_string(i + 1) + "-of-00004.gguf");
+    }
+
+    path small_part(int i) const {
+        const auto id = std::to_string(i + 1);
+        return root / ("River-1-Base-IQ1_S-IQ2_XXS-BF16-" + std::string(5 - id.size(), '0') + id + "-of-00011.gguf");
     }
 
     explicit fileset(const path & dir) : root(dir) {
@@ -36,6 +42,13 @@ struct fileset {
         }
         check(present == 0 || present == 4, "incomplete four-part River-1 set");
         packed = present == 4;
+        int weights = 0;
+        for (int i = 0; i < 11; ++i) {
+            weights += std::filesystem::is_regular_file(small_part(i));
+        }
+        check(weights == 0 || weights == 11, "incomplete eleven-part River-1 weights");
+        small = weights == 11;
+        check(!(small && packed), "use a separate directory for each River-1 layout");
     }
 
     path block(int i) const {
@@ -43,15 +56,28 @@ struct fileset {
     }
 
     path dense_file(int i) const {
+        if (small) {
+            static constexpr std::array<int, 10> ends = {1, 5, 9, 14, 18, 23, 27, 40, 51, 60};
+            return small_part(int(std::upper_bound(ends.begin(), ends.end(), i) - ends.begin()));
+        }
         return packed ? block(i) : root / "banks" / ("River-1-Base-blk" + std::to_string(i) + "-dense-BF16.gguf");
     }
 
     path bank_file(int i) const {
+        if (small) {
+            return small_part(i < 42 ? i / 6 : 7 + (i - 42) / 5);
+        }
         if (packed) { return block(i); }
         const auto dir = root / (i == 0 ? "layer0" : "banks");
         const auto base = "River-1-Base-blk" + std::to_string(i);
         const auto mixed = dir / (base + "-IQ1_S-IQ2_XXS.gguf");
         return std::filesystem::exists(mixed) ? mixed : dir / (base + "-IQ1_S.gguf");
+    }
+
+    path endpoint(bool output) const {
+        if (small) { return small_part(output ? 10 : 0); }
+        if (packed) { return part(output ? 3 : 0); }
+        return root / "banks" / (output ? "River-1-Base-readout-BF16.gguf" : "River-1-Base-embedding-BF16.gguf");
     }
 };
 
